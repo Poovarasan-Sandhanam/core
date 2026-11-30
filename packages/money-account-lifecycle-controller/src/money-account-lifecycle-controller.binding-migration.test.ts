@@ -52,14 +52,6 @@ const MIGRATION_CONTEXT = {
   currentAddress: '0x00000000000000000000000000000000000000bb',
 };
 
-const PAYER_MIGRATOR_STATE = {
-  phase: 'afterLink',
-  status: 'not_required',
-  details: null,
-  lastResult: null,
-  lastError: null,
-};
-
 function getMigrators(
   controller: MoneyAccountLifecycleController,
 ): BindingMigrationsState['migrators'] {
@@ -85,12 +77,12 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
         expect(migrator.getStatus).toHaveBeenCalledWith({
           ...MIGRATION_CONTEXT,
           identityStatus: 'MIGRATING',
+          migration: MIGRATING_IDENTITY.migration,
         });
         expect(migrator.reconcile).not.toHaveBeenCalled();
         expect(controller.state.bindingMigrations).toStrictEqual({
           ...MIGRATION_CONTEXT,
           migrators: {
-            'money-account-plus-payer': PAYER_MIGRATOR_STATE,
             vba: {
               phase: 'afterLink',
               status: 'pending',
@@ -118,6 +110,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
           expect(migrator.getStatus).toHaveBeenCalledWith({
             ...MIGRATION_CONTEXT,
             identityStatus: 'DONE',
+            migration: null,
           });
         },
       );
@@ -217,7 +210,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
       );
     });
 
-    it('records the built-in Money Account Plus payer migrator without any other migrator registered', async () => {
+    it('records no binding migrations while no migrator is registered', async () => {
       await withController(async ({ controller, mocks, init }) => {
         mocks.getDerivedIdentities.mockResolvedValue({
           identities: [MIGRATING_IDENTITY],
@@ -225,9 +218,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
 
         await init();
 
-        expect(getMigrators(controller)).toStrictEqual({
-          'money-account-plus-payer': PAYER_MIGRATOR_STATE,
-        });
+        expect(controller.state.bindingMigrations).toBeNull();
       });
     });
 
@@ -331,7 +322,6 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
         );
 
         expect(Object.keys(getMigrators(controller))).toStrictEqual([
-          'money-account-plus-payer',
           'second',
           'first',
         ]);
@@ -353,7 +343,9 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
 
         expect(() => controller.registerBindingMigrator(second)).not.toThrow();
         expect(second.getStatus).not.toHaveBeenCalled();
-        expect(getMigrators(controller).vba?.phase).toBe('afterLink');
+        expect(getMigrators(controller)).toStrictEqual({
+          vba: expect.objectContaining({ phase: 'afterLink' }),
+        });
       });
     });
 
@@ -387,7 +379,6 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
         controller.registerBindingMigrator(migrator);
 
         expect(getMigrators(controller)).toStrictEqual({
-          'money-account-plus-payer': PAYER_MIGRATOR_STATE,
           vba: {
             phase: 'afterLink',
             status: 'unknown',
@@ -512,6 +503,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
         expect(migrator.reconcile).toHaveBeenCalledWith({
           ...SUCCESSOR_CONTEXT,
           identityStatus: 'MIGRATING',
+          migration: null,
         });
         const [reconcileOrder] = migrator.reconcile.mock.invocationCallOrder;
         expect(reconcileOrder).toBeGreaterThan(
@@ -521,6 +513,27 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
           mocks.registerMigrationIntents.mock.invocationCallOrder[0],
         );
       });
+    });
+
+    it('gives the migrators the recorded migration when the migration resumes', async () => {
+      await withController(
+        { mpcAccountAddress: MFA_ACCOUNT_ADDRESS },
+        async ({ controller, mocks }) => {
+          mocks.getDerivedIdentities.mockResolvedValue({
+            identities: [MIGRATING_TO_SUCCESSOR_IDENTITY],
+          });
+          const migrator = buildBindingMigrator();
+          controller.registerBindingMigrator(migrator);
+
+          await controller.startMigration();
+
+          expect(migrator.reconcile).toHaveBeenCalledWith({
+            ...SUCCESSOR_CONTEXT,
+            identityStatus: 'MIGRATING',
+            migration: MIGRATION_TO_SUCCESSOR,
+          });
+        },
+      );
     });
 
     it('runs the beforeFundsTransfer migrators once the migration intents are registered, before starting the funds transfer', async () => {
@@ -535,6 +548,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
         expect(migrator.reconcile).toHaveBeenCalledWith({
           ...SUCCESSOR_CONTEXT,
           identityStatus: 'MIGRATING',
+          migration: null,
         });
         const [reconcileOrder] = migrator.reconcile.mock.invocationCallOrder;
         expect(reconcileOrder).toBeGreaterThan(
@@ -610,10 +624,6 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
         expect(controller.state.bindingMigrations).toStrictEqual({
           ...SUCCESSOR_CONTEXT,
           migrators: {
-            'money-account-plus-payer': {
-              ...PAYER_MIGRATOR_STATE,
-              lastResult: { status: 'not_required' },
-            },
             vba: {
               phase: 'afterLink',
               status: 'completed',
@@ -787,7 +797,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
           'Money Account migration is not available',
         );
         expect(second.reconcile).not.toHaveBeenCalled();
-        expect(getMigrators(controller).first?.lastResult).toBeNull();
+        expect(controller.state.bindingMigrations).toBeNull();
       });
     });
 
@@ -946,8 +956,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
 
         await controller.startMigration();
 
-        // Only the subscription intent check reads the identity.
-        expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(1);
+        expect(mocks.getDerivedIdentityByAddress).not.toHaveBeenCalled();
       });
     });
 
@@ -973,19 +982,18 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
               .mockResolvedValue({ identities: [MIGRATED_IDENTITY] });
             mocks.getDerivedIdentityByAddress
               .mockResolvedValueOnce(buildLinkedIdentityResponse())
-              .mockResolvedValueOnce(buildLinkedIdentityResponse())
               .mockResolvedValue(buildMigratedIdentityResponse());
             const migrator = buildBindingMigrator({ phase: 'afterDone' });
             controller.registerBindingMigrator(migrator);
 
             const migration = controller.startMigration();
             await vi.advanceTimersByTimeAsync(2000);
-            expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(2);
+            expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(1);
             expect(migrator.reconcile).not.toHaveBeenCalled();
             await vi.advanceTimersByTimeAsync(4000);
 
             expect(await migration).toBeUndefined();
-            expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(3);
+            expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(2);
             expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledWith(
               MONEY_ACCOUNT_ADDRESS,
             );
@@ -993,6 +1001,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
             expect(migrator.reconcile).toHaveBeenCalledWith({
               ...SUCCESSOR_CONTEXT,
               identityStatus: 'DONE',
+              migration: null,
             });
             expect(getLifecycle(controller)).toStrictEqual({
               type: 'mfa',
@@ -1047,11 +1056,11 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
 
           const migration = controller.startMigration();
           await vi.advanceTimersByTimeAsync(59_999);
-          expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(6);
+          expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(5);
           await vi.advanceTimersByTimeAsync(1);
 
           expect(await migration).toBeUndefined();
-          expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(7);
+          expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(6);
           expect(migrator.reconcile).not.toHaveBeenCalled();
         });
       });
@@ -1081,7 +1090,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
             await vi.advanceTimersByTimeAsync(2000);
 
             expect(await migration).toBeUndefined();
-            expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(2);
+            expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(1);
             expect(migrator.reconcile).not.toHaveBeenCalled();
           });
         },
@@ -1097,7 +1106,6 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
               .mockResolvedValue({ identities: [MIGRATED_IDENTITY] });
             const error = new Error('Network failure');
             mocks.getDerivedIdentityByAddress
-              .mockResolvedValueOnce(buildLinkedIdentityResponse())
               .mockRejectedValueOnce(error)
               .mockResolvedValue(buildMigratedIdentityResponse());
             const migrator = buildBindingMigrator({ phase: 'afterDone' });
@@ -1129,7 +1137,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
           expect(await migration).toStrictEqual(
             new Error('Money Account migration is not available'),
           );
-          expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(1);
+          expect(mocks.getDerivedIdentityByAddress).not.toHaveBeenCalled();
         });
       });
 
@@ -1153,6 +1161,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
             expect(migrator.reconcile).toHaveBeenCalledWith({
               ...SUCCESSOR_CONTEXT,
               identityStatus: 'DONE',
+              migration: null,
             });
           },
         );
@@ -1196,7 +1205,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
           await vi.advanceTimersByTimeAsync(58_000);
 
           expect(await migration).toBeUndefined();
-          expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(7);
+          expect(mocks.getDerivedIdentityByAddress).toHaveBeenCalledTimes(6);
         });
       });
     });
@@ -1225,6 +1234,7 @@ describe('MoneyAccountLifecycleController binding migrations', () => {
             expect(afterDone.reconcile).toHaveBeenCalledWith({
               ...SUCCESSOR_CONTEXT,
               identityStatus: 'DONE',
+              migration: null,
             });
             expect(afterLink.reconcile).not.toHaveBeenCalled();
             expect(mocks.createMoneyAccount).not.toHaveBeenCalled();
