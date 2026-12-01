@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Bump `immer` from `^11.2.10` to `^11.2.13` ([#11815](https://github.com/MetaMask/core/pull/11815))
+- Bump `@noble/curves` from `^1.9.7` to `^2.4.0` ([#11656](https://github.com/MetaMask/core/pull/11656))
 
 ## [36.1.3]
 
