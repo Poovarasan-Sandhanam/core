@@ -85,15 +85,15 @@ export class ServerStrategy implements PayStrategy<ServerQuote> {
   }
 
   /**
-   * Only transactions with a persisted server intent can be resumed, which is
-   * set when a single quote without a deposit wallet sweep or second leg is
-   * submitted.
+   * Only transactions with a persisted provider request can be resumed, which
+   * is set when a single quote without a deposit wallet sweep is submitted.
    *
    * @param transaction - The transaction to check.
    * @returns True if the transaction can be resumed.
    */
   canResume(transaction: TransactionMeta): boolean {
-    return Boolean(transaction.metamaskPay?.server);
+    const { provider, requestId } = transaction.metamaskPay ?? {};
+    return Boolean(provider && requestId);
   }
 
   async resume(

@@ -253,15 +253,24 @@ describe('ServerStrategy', () => {
   });
 
   describe('canResume', () => {
-    it('returns true when a server intent is persisted', () => {
+    it('returns true when a server request is persisted', () => {
       expect(
         new ServerStrategy().canResume({
-          metamaskPay: { server: { id: 'id', provider: 'relay' } },
+          metamaskPay: { provider: 'relay', requestId: 'id' },
         } as TransactionMeta),
       ).toBe(true);
     });
 
-    it('returns false when no server intent is persisted', () => {
+    it.each([
+      ['provider', { requestId: 'id' }],
+      ['request ID', { provider: 'relay' }],
+    ])('returns false when no %s is persisted', (_, metamaskPay) => {
+      expect(
+        new ServerStrategy().canResume({ metamaskPay } as TransactionMeta),
+      ).toBe(false);
+    });
+
+    it('returns false when no server request is persisted', () => {
       expect(
         new ServerStrategy().canResume({ metamaskPay: {} } as TransactionMeta),
       ).toBe(false);

@@ -2253,6 +2253,20 @@ export type MetamaskPayMetadata = {
   networkFeeFiat?: string;
 
   /**
+   * Provider the pay controller submitted the request to (e.g. "relay",
+   * "m0"), persisted so its status can be polled again after a restart.
+   * TC does not read this field.
+   */
+  provider?: string;
+
+  /**
+   * ID of the request submitted to `provider`, persisted so its status can be
+   * polled again after a restart.
+   * TC does not read this field.
+   */
+  requestId?: string;
+
+  /**
    * Timestamp (ms since epoch) set by the pay controller when it first starts
    * resuming this transaction after a restart. Later restarts keep resuming
    * until the pay controller's resume timeout has passed since this time.
@@ -2261,15 +2275,23 @@ export type MetamaskPayMetadata = {
   resumeAttemptedAt?: number;
 
   /**
-   * Intent submitted by the pay controller's server strategy, persisted so
-   * its status can be polled again after a restart.
+   * Second leg run on the target chain once the funds settle, persisted so it
+   * can still be submitted after a restart.
    * TC does not read this field.
    */
-  server?: {
-    /** Provider quote ID. */
-    id: string;
-    /** Provider the intent was submitted to (e.g. "relay", "m0"). */
-    provider: string;
+  secondLeg?: {
+    /** Chain the funds settle on and the second leg is submitted on. */
+    chainId: Hex;
+    /** Decimals of the settled token. */
+    decimals: number;
+    /** Account that receives the settled funds and submits the second leg. */
+    from: Hex;
+    /** Payment override used to build the calls of a post-quote second leg. */
+    paymentOverride?: string;
+    /** Address of the settled token. */
+    tokenAddress: Hex;
+    /** IDs of the transactions submitted as the second leg. */
+    transactionIds?: string[];
   };
 
   /** Source chain transaction hash if no local transaction. */

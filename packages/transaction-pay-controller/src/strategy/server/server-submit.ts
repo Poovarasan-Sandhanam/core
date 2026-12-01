@@ -4,10 +4,14 @@ import {
   toHex,
 } from '@metamask/controller-utils';
 import { SignTypedDataVersion } from '@metamask/keyring-controller';
-import { generateEIP7702BatchTransaction } from '@metamask/transaction-controller';
+import {
+  generateEIP7702BatchTransaction,
+  TransactionStatus,
+} from '@metamask/transaction-controller';
 import type {
   AuthorizationList,
   BatchTransactionParams,
+  MetamaskPayMetadata,
   TransactionMeta,
   TransactionParams,
   TransactionType,
@@ -16,11 +20,13 @@ import type { Hex } from '@metamask/utils';
 import { createModuleLogger, parseCaipAssetType } from '@metamask/utils';
 import { BigNumber } from 'bignumber.js';
 
+import type { PaymentOverride } from '../../constants.js';
 import { projectLogger } from '../../logger.js';
 import type {
   GetDelegationTransactionCallback,
   PayStrategyExecuteRequest,
   PayStrategyResumeRequest,
+  TransactionData,
   TransactionPayControllerMessenger,
   TransactionPayQuote,
 } from '../../types.js';
@@ -32,6 +38,7 @@ import {
   logGasPaymentOutcome,
   resolveGasPayment,
 } from '../../utils/gas-payment.js';
+import { waitForKeyringUnlock } from '../../utils/keyring.js';
 import {
   submitPolymarketWithdraw,
   sweepPolymarketDepositWallet,
@@ -78,6 +85,15 @@ const log = createModuleLogger(projectLogger, 'server-strategy');
 const MISSING_TARGET_HASH = '0x' as Hex;
 
 const RETRYABLE_CLIENT_ERROR_STATUSES = [408, 429];
+
+type SecondLeg = NonNullable<MetamaskPayMetadata['secondLeg']>;
+
+type ServerRequest = {
+  /** ID to poll. */
+  id: string;
+  /** Provider the request was submitted to. */
+  provider: string;
+};
 
 const DOMAIN_FIELD_MAP: Record<string, { name: string; type: string }> = {
   name: { name: 'name', type: 'string' },
@@ -139,7 +155,8 @@ export async function submitServerQuotes(
 
   let transactionHash: Hex | undefined;
 
-  // Only a single quote is resumable, as the persisted intent covers one quote.
+  // Only a single quote is resumable, as the persisted request covers one
+  // quote.
   const isSingleQuote = quotes.length === 1;
 
   for (const quote of quotes) {
@@ -155,26 +172,50 @@ export async function submitServerQuotes(
 }
 
 /**
- * Resume polling a server intent after a restart, using the intent persisted
- * on the transaction when it was submitted.
+ * Resume a server request after a restart, using the request persisted on the
+ * transaction when it was submitted.
+ *
+ * Works out where the flow stopped from existing state:
+ * 1. If the second leg was already published, wait for it rather than
+ * submitting it again.
+ * 2. Otherwise wait for the source transactions, so the status request has
+ * the source hash and logs, then poll until the request settles.
+ * 3. Submit the second leg, if the quote required one.
  *
  * @param request - Resume request.
- * @returns An object containing the target-chain transaction hash.
+ * @returns An object containing the final transaction hash.
  */
 export async function resumeServerQuote(
   request: PayStrategyResumeRequest,
 ): Promise<{ transactionHash?: Hex }> {
   const { messenger, transaction } = request;
-  const intent = transaction.metamaskPay?.server;
+  const { isPostQuote, provider, requestId, secondLeg } =
+    transaction.metamaskPay ?? {};
 
-  if (!intent) {
-    throw new Error('Missing server intent');
+  if (!provider || !requestId) {
+    throw new Error('Missing server request');
   }
 
-  log('Resuming server intent', { id: transaction.id, intent });
+  log('Resuming server request', {
+    id: transaction.id,
+    provider,
+    requestId,
+    secondLeg,
+  });
+
+  const publishedSecondLegHash = secondLeg
+    ? await waitForPublishedSecondLeg(transaction, secondLeg, messenger)
+    : undefined;
+
+  if (publishedSecondLegHash) {
+    markIntentComplete(transaction.id, messenger);
+    return { transactionHash: publishedSecondLegHash };
+  }
+
+  await waitForSourceTransactions(transaction, messenger);
 
   const completion = await waitForServerCompletion(
-    intent,
+    { id: requestId, provider },
     messenger,
     transaction.id,
   );
@@ -183,9 +224,26 @@ export async function resumeServerQuote(
 
   throwIfNotConfirmed(completion);
 
+  const targetHash = completion.targetHash ?? MISSING_TARGET_HASH;
+
+  let secondLegHash: Hex | undefined;
+
+  if (secondLeg) {
+    // Polling can take minutes, during which the wallet may have been locked.
+    await waitForKeyringUnlock(messenger);
+
+    secondLegHash = await submitServerSecondLeg({
+      isPostQuote: Boolean(isPostQuote),
+      messenger,
+      secondLeg,
+      targetHash,
+      transaction: getTransaction(transaction.id, messenger) ?? transaction,
+    });
+  }
+
   markIntentComplete(transaction.id, messenger);
 
-  return { transactionHash: completion.targetHash ?? MISSING_TARGET_HASH };
+  return { transactionHash: secondLegHash ?? targetHash };
 }
 
 /**
@@ -317,16 +375,23 @@ async function executeSingleServerQuote(
   );
 
   const isDepositWallet = Boolean(quote.request.isPolymarketDepositWallet);
-  const isResumable =
-    isSingleQuote && !isDepositWallet && !quote.requiresSecondLeg;
+  const isResumable = isSingleQuote && !isDepositWallet;
+  const secondLeg = quote.requiresSecondLeg ? getSecondLeg(quote) : undefined;
 
-  let intent = { id: quote.original.id, provider: quote.original.provider };
+  let serverRequest: ServerRequest = {
+    id: quote.original.id,
+    provider: quote.original.provider,
+  };
 
-  // Persist the intent before submitting so polling can resume after a
-  // restart. Deposit wallet sweeps and second legs need in-memory state, so
-  // those quotes are not resumable.
+  // Persist the request before submitting so it can resume after a restart.
+  // Deposit wallet sweeps need in-memory state, so those quotes are not
+  // resumable.
   if (isResumable) {
-    persistServerIntent(intent, transaction.id, messenger);
+    persistResumeData(transaction.id, messenger, {
+      provider: serverRequest.provider,
+      requestId: serverRequest.id,
+      secondLeg,
+    });
   }
 
   // Phase 1: off-chain signature steps (e.g. Relay authorize, HyperLiquid deposit).
@@ -354,16 +419,16 @@ async function executeSingleServerQuote(
 
   // The server submit can return a different ID to poll with.
   if (statusId) {
-    intent = { ...intent, id: statusId };
+    serverRequest = { ...serverRequest, id: statusId };
 
     if (isResumable) {
-      persistServerIntent(intent, transaction.id, messenger);
+      persistResumeData(transaction.id, messenger, { requestId: statusId });
     }
   }
 
   // Phase 3: poll until the intent settles on the target chain.
   const completion = await waitForServerCompletion(
-    intent,
+    serverRequest,
     messenger,
     transaction.id,
   );
@@ -392,8 +457,14 @@ async function executeSingleServerQuote(
 
   // Phase 4: submit the calls the quote could not execute itself, now that the
   // funds have settled on the target chain.
-  const secondLegHash = quote.requiresSecondLeg
-    ? await submitServerSecondLeg(quote, messenger, transaction, targetHash)
+  const secondLegHash = secondLeg
+    ? await submitServerSecondLeg({
+        isPostQuote: Boolean(quote.request.isPostQuote),
+        messenger,
+        secondLeg,
+        targetHash,
+        transaction,
+      })
     : undefined;
 
   // Only complete once every leg has landed, so a failed second leg does not
@@ -404,27 +475,217 @@ async function executeSingleServerQuote(
 }
 
 /**
- * Persist a server intent on the parent transaction so polling can resume
- * after a restart.
+ * Persist the data needed to resume a server request after a restart on the
+ * parent transaction.
  *
- * @param intent - Server intent to poll.
- * @param intent.id - ID to poll.
- * @param intent.provider - Provider the intent was submitted to.
  * @param transactionId - ID of the parent transaction.
  * @param messenger - Controller messenger.
+ * @param data - Resume data to merge into `metamaskPay`.
  */
-function persistServerIntent(
-  intent: { id: string; provider: string },
+function persistResumeData(
   transactionId: string,
   messenger: TransactionPayControllerMessenger,
+  data: Pick<MetamaskPayMetadata, 'provider' | 'requestId' | 'secondLeg'>,
 ): void {
   updateTransaction(
-    { transactionId, messenger, note: 'Add server intent for resume' },
+    { transactionId, messenger, note: 'Add server request for resume' },
     (tx) => {
-      tx.metamaskPay ??= {};
-      tx.metamaskPay.server = intent;
+      tx.metamaskPay = { ...tx.metamaskPay, ...data };
     },
   );
+}
+
+/**
+ * Get the second leg a server quote requires once its funds settle.
+ *
+ * @param quote - Server quote.
+ * @returns The second leg.
+ */
+function getSecondLeg(quote: TransactionPayQuote<ServerQuote>): SecondLeg {
+  const {
+    from,
+    isPostQuote,
+    paymentOverride,
+    recipient,
+    targetChainId,
+    targetTokenAddress,
+  } = quote.request;
+
+  return {
+    chainId: targetChainId,
+    decimals: quote.original.output.decimals,
+    from: recipient ?? from,
+    ...(isPostQuote && paymentOverride ? { paymentOverride } : {}),
+    tokenAddress: targetTokenAddress,
+  };
+}
+
+/**
+ * Wait for a second leg published before a restart.
+ *
+ * Fails any second-leg transaction that was never published, since nothing
+ * publishes it after a restart.
+ *
+ * @param transaction - Parent transaction being resumed.
+ * @param secondLeg - Persisted second leg.
+ * @param messenger - Controller messenger.
+ * @returns The hash of the confirmed second leg, or undefined if it was never
+ * published.
+ */
+async function waitForPublishedSecondLeg(
+  transaction: TransactionMeta,
+  secondLeg: SecondLeg,
+  messenger: TransactionPayControllerMessenger,
+): Promise<Hex | undefined> {
+  const children = getChildTransactions(secondLeg.transactionIds, messenger);
+
+  failUnpublishedTransactions(
+    transaction.id,
+    children,
+    messenger,
+    'Second leg not published before restart',
+  );
+
+  const published = children.filter((child) =>
+    [TransactionStatus.confirmed, TransactionStatus.submitted].includes(
+      child.status,
+    ),
+  );
+
+  if (!published.length) {
+    return undefined;
+  }
+
+  log('Waiting for published second leg', {
+    id: transaction.id,
+    transactionIds: published.map((child) => child.id),
+  });
+
+  await Promise.all(
+    published.map((child) => waitForTransactionConfirmed(child.id, messenger)),
+  );
+
+  return getTransaction(published.at(-1)?.id as string, messenger)?.hash as
+    | Hex
+    | undefined;
+}
+
+/**
+ * Wait for the source transactions submitted before a restart, and persist
+ * the source hash so the status request can include its logs.
+ *
+ * Fails, and throws for, any source transaction that was never published,
+ * since nothing publishes it after a restart.
+ *
+ * @param transaction - Parent transaction being resumed.
+ * @param messenger - Controller messenger.
+ */
+async function waitForSourceTransactions(
+  transaction: TransactionMeta,
+  messenger: TransactionPayControllerMessenger,
+): Promise<void> {
+  const secondLegIds = transaction.metamaskPay?.secondLeg?.transactionIds ?? [];
+
+  const sourceIds = (transaction.requiredTransactionIds ?? []).filter(
+    (id) => !secondLegIds.includes(id),
+  );
+
+  const children = getChildTransactions(sourceIds, messenger);
+
+  if (!children.length) {
+    return;
+  }
+
+  const hasUnpublished = failUnpublishedTransactions(
+    transaction.id,
+    children,
+    messenger,
+    'Source transaction not published before restart',
+  );
+
+  if (hasUnpublished) {
+    throw new Error('Source transaction not published before restart');
+  }
+
+  log('Waiting for source transactions', {
+    id: transaction.id,
+    transactionIds: children.map((child) => child.id),
+  });
+
+  await Promise.all(
+    children.map((child) => waitForTransactionConfirmed(child.id, messenger)),
+  );
+
+  const sourceHash = getTransaction(children.at(-1)?.id as string, messenger)
+    ?.hash as Hex | undefined;
+
+  if (sourceHash && !transaction.metamaskPay?.sourceHash) {
+    updateTransaction(
+      {
+        transactionId: transaction.id,
+        messenger,
+        note: 'Add source hash from resumed server transaction',
+      },
+      (tx) => {
+        tx.metamaskPay ??= {};
+        tx.metamaskPay.sourceHash = sourceHash;
+      },
+    );
+  }
+}
+
+/**
+ * Get the child transactions with the given IDs that still exist.
+ *
+ * @param transactionIds - Child transaction IDs.
+ * @param messenger - Controller messenger.
+ * @returns The child transactions.
+ */
+function getChildTransactions(
+  transactionIds: string[] | undefined,
+  messenger: TransactionPayControllerMessenger,
+): TransactionMeta[] {
+  return (transactionIds ?? [])
+    .map((id) => getTransaction(id, messenger))
+    .filter((child): child is TransactionMeta => Boolean(child));
+}
+
+/**
+ * Fail every child transaction that was never published.
+ *
+ * @param parentId - Parent transaction ID, for logging.
+ * @param children - Child transactions.
+ * @param messenger - Controller messenger.
+ * @param message - Error message to fail them with.
+ * @returns True if any child was unpublished.
+ */
+function failUnpublishedTransactions(
+  parentId: string,
+  children: TransactionMeta[],
+  messenger: TransactionPayControllerMessenger,
+  message: string,
+): boolean {
+  const unpublished = children.filter((child) =>
+    [TransactionStatus.approved, TransactionStatus.signed].includes(
+      child.status,
+    ),
+  );
+
+  for (const child of unpublished) {
+    log('Failing unpublished transaction', {
+      childId: child.id,
+      parentId,
+      status: child.status,
+    });
+
+    messenger.call(
+      'TransactionController:failTransaction',
+      child.id,
+      new Error(message),
+    );
+  }
+
+  return unpublished.length > 0;
 }
 
 /**
@@ -470,38 +731,46 @@ function markIntentComplete(
  * Submit the calls a server quote could not execute itself, from the account
  * the funds settled on.
  *
- * @param quote - Server quote.
- * @param messenger - Controller messenger.
- * @param transaction - Original transaction meta.
- * @param targetHash - Hash of the settlement on the target chain.
+ * @param options - Submit options.
+ * @param options.isPostQuote - Whether the transaction is a post-quote flow.
+ * @param options.messenger - Controller messenger.
+ * @param options.secondLeg - Second leg to submit.
+ * @param options.targetHash - Hash of the settlement on the target chain.
+ * @param options.transaction - Original transaction meta.
  * @returns Hash of the second-leg transaction, if available.
  */
-async function submitServerSecondLeg(
-  quote: TransactionPayQuote<ServerQuote>,
-  messenger: TransactionPayControllerMessenger,
-  transaction: TransactionMeta,
-  targetHash: Hex | undefined,
-): Promise<Hex | undefined> {
-  const { from, isPostQuote, recipient, targetChainId, targetTokenAddress } =
-    quote.request;
+async function submitServerSecondLeg({
+  isPostQuote,
+  messenger,
+  secondLeg,
+  targetHash,
+  transaction,
+}: {
+  isPostQuote: boolean;
+  messenger: TransactionPayControllerMessenger;
+  secondLeg: SecondLeg;
+  targetHash: Hex | undefined;
+  transaction: TransactionMeta;
+}): Promise<Hex | undefined> {
+  const { chainId, from, tokenAddress } = secondLeg;
 
   const { transactionHash } = await submitSecondLeg({
-    chainId: targetChainId,
-    from: recipient ?? from,
+    chainId,
+    from,
     // Post-quote flows carry no calls of their own, so the payment override
     // builds the batch for the settled amount.
     getCalls: isPostQuote
       ? async (sourceAmountRaw): Promise<BatchTransactionParams[]> =>
           await buildPaymentOverrideCalls({
             messenger,
-            quote,
+            secondLeg,
             sourceAmountRaw,
             transaction,
           })
       : undefined,
     messenger,
     settlementHash: targetHash === MISSING_TARGET_HASH ? undefined : targetHash,
-    tokenAddress: targetTokenAddress,
+    tokenAddress,
     transaction,
   });
 
@@ -511,30 +780,43 @@ async function submitServerSecondLeg(
 /**
  * Build the second-leg batch from the payment override for the settled amount.
  *
+ * After a restart the pay controller no longer has the transaction data, so
+ * it is rebuilt from the persisted second leg.
+ *
  * @param options - Build options.
  * @param options.messenger - Controller messenger.
- * @param options.quote - Server quote that settled.
+ * @param options.secondLeg - Second leg being submitted.
  * @param options.sourceAmountRaw - Settled amount in raw units.
  * @param options.transaction - Original transaction meta.
  * @returns The batch calls.
  */
 async function buildPaymentOverrideCalls({
   messenger,
-  quote,
+  secondLeg,
   sourceAmountRaw,
   transaction,
 }: {
   messenger: TransactionPayControllerMessenger;
-  quote: TransactionPayQuote<ServerQuote>;
+  secondLeg: SecondLeg;
   sourceAmountRaw: string;
   transaction: TransactionMeta;
 }): Promise<BatchTransactionParams[]> {
-  const { transactionData } = messenger.call(
+  const { transactionData: transactionDataList } = messenger.call(
     'TransactionPayController:getState',
   );
 
+  const transactionData: TransactionData = transactionDataList[
+    transaction.id
+  ] ?? {
+    atomic: false,
+    isLoading: false,
+    isPostQuote: true,
+    paymentOverride: secondLeg.paymentOverride as PaymentOverride | undefined,
+    tokens: [],
+  };
+
   const amount = new BigNumber(sourceAmountRaw)
-    .shiftedBy(-quote.original.output.decimals)
+    .shiftedBy(-secondLeg.decimals)
     .toFixed();
 
   const { calls } = await messenger.call(
@@ -542,7 +824,7 @@ async function buildPaymentOverrideCalls({
     {
       amount,
       transaction,
-      transactionData: transactionData[transaction.id],
+      transactionData,
     },
   );
 
@@ -1464,16 +1746,16 @@ function deriveEIP712DomainType(
  * Elapsed time is measured from the parent transaction's `submittedTime`, set
  * when the pay publish hook starts, so it carries over a restart.
  *
- * @param intent - Server intent being polled.
- * @param intent.id - ID to poll, either the quote ID or the ID returned by
+ * @param serverRequest - Server request being polled.
+ * @param serverRequest.id - ID to poll, either the quote ID or the ID returned by
  * the server submit.
- * @param intent.provider - Provider the intent was submitted to.
+ * @param serverRequest.provider - Provider the request was submitted to.
  * @param messenger - Controller messenger.
  * @param transactionId - ID of the parent transaction.
  * @returns The terminal status and the target-chain hash when reported.
  */
 async function waitForServerCompletion(
-  intent: { id: string; provider: string },
+  serverRequest: ServerRequest,
   messenger: TransactionPayControllerMessenger,
   transactionId: string,
 ): Promise<ServerCompletion> {
@@ -1500,9 +1782,9 @@ async function waitForServerCompletion(
       statusResponse = await getServerStatus(messenger, {
         elapsedMs: Date.now() - startTime,
         hash,
-        id: intent.id,
+        id: serverRequest.id,
         logs: sourceLogs,
-        provider: intent.provider,
+        provider: serverRequest.provider,
       });
     } catch (error) {
       if (isClientError(error)) {

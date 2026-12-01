@@ -22,6 +22,7 @@ import {
   getSlippage,
   isEIP7702Chain,
 } from '../../utils/feature-flags.js';
+import { waitForKeyringUnlock } from '../../utils/keyring.js';
 import {
   submitPolymarketWithdraw,
   sweepPolymarketDepositWallet,
@@ -65,6 +66,7 @@ vi.mock(import('@metamask/transaction-controller'), async (importOriginal) => ({
   generateEIP7702BatchTransaction: vi.fn(),
 }));
 vi.mock(import('../../utils/feature-flags.js'));
+vi.mock(import('../../utils/keyring.js'));
 vi.mock(import('../../utils/polymarket/withdraw.js'));
 vi.mock(import('../../utils/provider.js'), async (importOriginal) => ({
   ...(await importOriginal()),
@@ -98,6 +100,8 @@ const SOURCE_TOKEN_ADDRESS_MOCK =
   '0x5555555555555555555555555555555555555555' as Hex;
 const TARGET_HASH_MOCK = '0xtarget' as Hex;
 const SOURCE_HASH_MOCK = '0xsource' as Hex;
+const TARGET_TOKEN_ADDRESS_MOCK =
+  '0x6666666666666666666666666666666666666666' as Hex;
 
 const TRANSACTION_META_MOCK = {
   chainId: '0x1',
@@ -211,6 +215,7 @@ describe('submitServerQuotes', () => {
   const {
     addTransactionMock: addTxMock,
     addTransactionBatchMock: addTxBatchMock,
+    failTransactionMock,
     findNetworkClientIdByChainIdMock,
     getControllerStateMock,
     getDelegationTransactionMock,
@@ -543,15 +548,79 @@ describe('submitServerQuotes', () => {
       expect(result).toStrictEqual({ transactionHash: SECOND_LEG_HASH_MOCK });
     });
 
-    it('does not persist the server intent', async () => {
-      submitServerIntentMock.mockResolvedValue({
-        id: 'submitted-id-mock',
-        success: true,
+    it('persists the second leg before submitting', async () => {
+      submitServerIntentMock.mockImplementation(async () => {
+        expect(currentTransaction.metamaskPay?.secondLeg).toStrictEqual({
+          chainId: '0x1',
+          decimals: 6,
+          from: QUOTE_FROM_MOCK,
+          tokenAddress: TARGET_TOKEN_ADDRESS_MOCK,
+        });
+        return { id: 'submitted-id-mock', success: true };
       });
 
       await submitServerQuotes(request);
 
-      expect(currentTransaction.metamaskPay?.server).toBeUndefined();
+      expect(submitServerIntentMock).toHaveBeenCalled();
+      expect(currentTransaction.metamaskPay).toStrictEqual(
+        expect.objectContaining({
+          provider: ORIGINAL_QUOTE_MOCK.provider,
+          requestId: 'submitted-id-mock',
+        }),
+      );
+    });
+
+    it('persists the payment override for a post-quote second leg', async () => {
+      getControllerStateMock.mockReturnValue({
+        transactionData: {},
+        transactions: [],
+      });
+      getPaymentOverrideDataMock.mockResolvedValue({ calls: [] });
+
+      request.quotes = [
+        {
+          ...cloneDeep(QUOTE_MOCK),
+          request: {
+            ...QUOTE_MOCK.request,
+            isPostQuote: true,
+            paymentOverride: PaymentOverride.MoneyAccount,
+          },
+          requiresSecondLeg: true,
+        },
+      ];
+
+      await submitServerQuotes(request);
+
+      expect(currentTransaction.metamaskPay?.secondLeg).toStrictEqual(
+        expect.objectContaining({
+          paymentOverride: PaymentOverride.MoneyAccount,
+        }),
+      );
+    });
+
+    it('does not persist the payment override when not post-quote', async () => {
+      getControllerStateMock.mockReturnValue({
+        transactionData: {},
+        transactions: [],
+      });
+      getPaymentOverrideDataMock.mockResolvedValue({ calls: [] });
+
+      request.quotes = [
+        {
+          ...cloneDeep(QUOTE_MOCK),
+          request: {
+            ...QUOTE_MOCK.request,
+            paymentOverride: PaymentOverride.MoneyAccount,
+          },
+          requiresSecondLeg: true,
+        },
+      ];
+
+      await submitServerQuotes(request);
+
+      expect(
+        currentTransaction.metamaskPay?.secondLeg?.paymentOverride,
+      ).toBeUndefined();
     });
 
     it('submits from the quote recipient when set', async () => {
@@ -1131,10 +1200,10 @@ describe('submitServerQuotes', () => {
       expect(currentTransaction.metamaskPay?.sourceHash).toBe(SOURCE_HASH_MOCK);
     });
 
-    it('does not persist the server intent', async () => {
+    it('does not persist the server request', async () => {
       await submitServerQuotes(request);
 
-      expect(currentTransaction.metamaskPay?.server).toBeUndefined();
+      expect(currentTransaction.metamaskPay?.requestId).toBeUndefined();
     });
 
     it('sweeps leftover USDC.e after confirmation', async () => {
@@ -2210,18 +2279,22 @@ describe('submitServerQuotes', () => {
   describe('resume', () => {
     const getTransactionMock = vi.mocked(getTransaction);
 
-    it('persists the server intent for a single quote', async () => {
+    it('persists the server request for a single quote', async () => {
       await submitServerQuotes(request);
 
-      expect(currentTransaction.metamaskPay?.server).toStrictEqual({
-        id: ORIGINAL_QUOTE_MOCK.id,
-        provider: ORIGINAL_QUOTE_MOCK.provider,
-      });
+      expect(currentTransaction.metamaskPay).toStrictEqual(
+        expect.objectContaining({
+          provider: ORIGINAL_QUOTE_MOCK.provider,
+          requestId: ORIGINAL_QUOTE_MOCK.id,
+        }),
+      );
     });
 
-    it('persists the server intent before submitting', async () => {
+    it('persists the server request before submitting', async () => {
       submitServerIntentMock.mockImplementation(async () => {
-        expect(currentTransaction.metamaskPay?.server).toBeDefined();
+        expect(currentTransaction.metamaskPay?.requestId).toBe(
+          ORIGINAL_QUOTE_MOCK.id,
+        );
         return { success: true };
       });
 
@@ -2238,18 +2311,40 @@ describe('submitServerQuotes', () => {
 
       await submitServerQuotes(request);
 
-      expect(currentTransaction.metamaskPay?.server).toStrictEqual({
-        id: 'submitted-id-mock',
-        provider: ORIGINAL_QUOTE_MOCK.provider,
-      });
+      expect(currentTransaction.metamaskPay).toStrictEqual(
+        expect.objectContaining({
+          provider: ORIGINAL_QUOTE_MOCK.provider,
+          requestId: 'submitted-id-mock',
+        }),
+      );
     });
 
-    it('does not persist the server intent for multiple quotes', async () => {
+    it('does not persist the ID returned by submit for multiple quotes', async () => {
+      request.quotes = [cloneDeep(QUOTE_MOCK), cloneDeep(QUOTE_MOCK)];
+
+      submitServerIntentMock.mockResolvedValue({
+        id: 'submitted-id-mock',
+        success: true,
+      });
+
+      await submitServerQuotes(request);
+
+      expect(currentTransaction.metamaskPay?.requestId).toBeUndefined();
+    });
+
+    it('does not persist the server request for multiple quotes', async () => {
       request.quotes = [cloneDeep(QUOTE_MOCK), cloneDeep(QUOTE_MOCK)];
 
       await submitServerQuotes(request);
 
-      expect(currentTransaction.metamaskPay?.server).toBeUndefined();
+      expect(currentTransaction.metamaskPay?.provider).toBeUndefined();
+      expect(currentTransaction.metamaskPay?.requestId).toBeUndefined();
+    });
+
+    it('does not persist a second leg when the quote embedded the calls', async () => {
+      await submitServerQuotes(request);
+
+      expect(currentTransaction.metamaskPay?.secondLeg).toBeUndefined();
     });
 
     it('measures elapsed time from the parent submitted time', async () => {
@@ -2272,33 +2367,77 @@ describe('submitServerQuotes', () => {
   });
 
   describe('resumeServerQuote', () => {
-    const getTransactionMock = vi.mocked(getTransaction);
+    const SECOND_LEG_HASH_MOCK = '0xsecondleg' as Hex;
+    const SECOND_LEG_MOCK = {
+      chainId: '0x1' as Hex,
+      decimals: 6,
+      from: QUOTE_FROM_MOCK,
+      tokenAddress: TARGET_TOKEN_ADDRESS_MOCK,
+    };
 
+    const getTransactionMock = vi.mocked(getTransaction);
+    const submitSecondLegMock = vi.mocked(submitSecondLeg);
+    const waitForKeyringUnlockMock = vi.mocked(waitForKeyringUnlock);
+    const waitForTransactionConfirmedMock = vi.mocked(
+      waitForTransactionConfirmed,
+    );
+
+    let children: TransactionMeta[];
     let resumeTransaction: TransactionMeta;
 
+    /**
+     * Build a child transaction of the resumed transaction.
+     *
+     * @param id - Child transaction ID.
+     * @param status - Child transaction status.
+     * @param hash - Child transaction hash.
+     * @returns The child transaction.
+     */
+    function buildChild(
+      id: string,
+      status: TransactionStatus,
+      hash?: Hex,
+    ): TransactionMeta {
+      return { hash, id, status } as TransactionMeta;
+    }
+
     beforeEach(() => {
+      children = [];
+
       resumeTransaction = {
         ...cloneDeep(TRANSACTION_META_MOCK),
-        metamaskPay: { server: { id: 'resume-id', provider: 'm0' } },
+        metamaskPay: { provider: 'm0', requestId: 'resume-id' },
         status: TransactionStatus.approved,
         submittedTime: 1000,
       };
 
-      getTransactionMock.mockReturnValue(resumeTransaction);
+      getTransactionMock.mockImplementation(
+        (id) =>
+          children.find((child) => child.id === id) ??
+          (id === resumeTransaction.id ? resumeTransaction : undefined),
+      );
+      submitSecondLegMock.mockResolvedValue({
+        transactionHash: SECOND_LEG_HASH_MOCK,
+      });
+      waitForKeyringUnlockMock.mockResolvedValue();
+      waitForTransactionConfirmedMock.mockResolvedValue();
     });
 
-    it('throws when no server intent is persisted', async () => {
+    it.each([
+      ['no pay metadata', undefined],
+      ['no request ID', { provider: 'm0' }],
+    ])('throws when there is %s', async (_, metamaskPay) => {
       await expect(
         resumeServerQuote({
           messenger,
-          transaction: { ...resumeTransaction, metamaskPay: {} },
+          transaction: { ...resumeTransaction, metamaskPay },
         }),
-      ).rejects.toThrow('Missing server intent');
+      ).rejects.toThrow('Missing server request');
 
       expect(getServerStatusMock).not.toHaveBeenCalled();
     });
 
-    it('polls the persisted intent with elapsed time from the submitted time', async () => {
+    it('polls the persisted request with elapsed time from the submitted time', async () => {
       const dateNowMock = vi.spyOn(Date, 'now').mockReturnValue(61000);
 
       await resumeServerQuote({ messenger, transaction: resumeTransaction });
@@ -2347,6 +2486,305 @@ describe('submitServerQuotes', () => {
       ).rejects.toThrow(message);
 
       expect(currentTransaction.isIntentComplete).toBeUndefined();
+    });
+
+    describe('source transactions', () => {
+      beforeEach(() => {
+        resumeTransaction.requiredTransactionIds = ['source-1', 'source-2'];
+      });
+
+      it('waits for published source transactions before polling', async () => {
+        children = [
+          buildChild('source-1', TransactionStatus.confirmed, '0xsource1'),
+          buildChild('source-2', TransactionStatus.submitted, SOURCE_HASH_MOCK),
+        ];
+
+        waitForTransactionConfirmedMock.mockImplementation(async () => {
+          expect(getServerStatusMock).not.toHaveBeenCalled();
+        });
+
+        await resumeServerQuote({ messenger, transaction: resumeTransaction });
+
+        expect(waitForTransactionConfirmedMock).toHaveBeenCalledWith(
+          'source-1',
+          messenger,
+        );
+        expect(waitForTransactionConfirmedMock).toHaveBeenCalledWith(
+          'source-2',
+          messenger,
+        );
+        expect(getServerStatusMock).toHaveBeenCalled();
+      });
+
+      it('persists the hash of the last source transaction', async () => {
+        children = [
+          buildChild('source-1', TransactionStatus.confirmed, '0xsource1'),
+          buildChild('source-2', TransactionStatus.confirmed, SOURCE_HASH_MOCK),
+        ];
+
+        await resumeServerQuote({ messenger, transaction: resumeTransaction });
+
+        expect(currentTransaction.metamaskPay?.sourceHash).toBe(
+          SOURCE_HASH_MOCK,
+        );
+      });
+
+      it('does not replace a persisted source hash', async () => {
+        resumeTransaction.metamaskPay = {
+          ...resumeTransaction.metamaskPay,
+          sourceHash: '0xexisting',
+        };
+
+        children = [
+          buildChild('source-1', TransactionStatus.confirmed, '0xsource1'),
+          buildChild('source-2', TransactionStatus.confirmed, SOURCE_HASH_MOCK),
+        ];
+
+        await resumeServerQuote({ messenger, transaction: resumeTransaction });
+
+        expect(updateTransactionMock).not.toHaveBeenCalledWith(
+          expect.anything(),
+          'Add source hash from resumed server transaction',
+        );
+      });
+
+      it.each([TransactionStatus.approved, TransactionStatus.signed])(
+        'fails a %s source transaction and throws',
+        async (status) => {
+          children = [
+            buildChild('source-1', TransactionStatus.confirmed, '0xsource1'),
+            buildChild('source-2', status),
+          ];
+
+          await expect(
+            resumeServerQuote({ messenger, transaction: resumeTransaction }),
+          ).rejects.toThrow('Source transaction not published before restart');
+
+          expect(failTransactionMock).toHaveBeenCalledTimes(1);
+          expect(failTransactionMock).toHaveBeenCalledWith(
+            'source-2',
+            new Error('Source transaction not published before restart'),
+          );
+          expect(getServerStatusMock).not.toHaveBeenCalled();
+        },
+      );
+
+      it('throws when a source transaction fails', async () => {
+        children = [
+          buildChild('source-1', TransactionStatus.submitted, '0xsource1'),
+        ];
+
+        waitForTransactionConfirmedMock.mockRejectedValue(
+          new Error('Transaction failed'),
+        );
+
+        await expect(
+          resumeServerQuote({ messenger, transaction: resumeTransaction }),
+        ).rejects.toThrow('Transaction failed');
+
+        expect(getServerStatusMock).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('second leg', () => {
+      beforeEach(() => {
+        resumeTransaction.metamaskPay = {
+          ...resumeTransaction.metamaskPay,
+          secondLeg: cloneDeep(SECOND_LEG_MOCK),
+        };
+      });
+
+      it('submits the second leg after the request settles', async () => {
+        const result = await resumeServerQuote({
+          messenger,
+          transaction: resumeTransaction,
+        });
+
+        expect(submitSecondLegMock).toHaveBeenCalledWith({
+          chainId: '0x1',
+          from: QUOTE_FROM_MOCK,
+          getCalls: undefined,
+          messenger,
+          settlementHash: TARGET_HASH_MOCK,
+          tokenAddress: TARGET_TOKEN_ADDRESS_MOCK,
+          transaction: resumeTransaction,
+        });
+        expect(result).toStrictEqual({ transactionHash: SECOND_LEG_HASH_MOCK });
+        expect(currentTransaction.isIntentComplete).toBe(true);
+      });
+
+      it('submits the second leg with the latest parent transaction', async () => {
+        const latestTransaction = { ...resumeTransaction, hash: '0xlatest' };
+
+        getTransactionMock.mockReturnValue(latestTransaction);
+
+        await resumeServerQuote({ messenger, transaction: resumeTransaction });
+
+        expect(submitSecondLegMock).toHaveBeenCalledWith(
+          expect.objectContaining({ transaction: latestTransaction }),
+        );
+      });
+
+      it('submits the second leg with the resumed transaction when it is no longer in state', async () => {
+        getTransactionMock.mockReturnValue(undefined);
+
+        await resumeServerQuote({ messenger, transaction: resumeTransaction });
+
+        expect(submitSecondLegMock).toHaveBeenCalledWith(
+          expect.objectContaining({ transaction: resumeTransaction }),
+        );
+      });
+
+      it('waits for keyring unlock before submitting the second leg', async () => {
+        waitForKeyringUnlockMock.mockImplementation(async () => {
+          expect(submitSecondLegMock).not.toHaveBeenCalled();
+        });
+
+        await resumeServerQuote({ messenger, transaction: resumeTransaction });
+
+        expect(waitForKeyringUnlockMock).toHaveBeenCalledWith(messenger);
+        expect(submitSecondLegMock).toHaveBeenCalled();
+      });
+
+      it('falls back to the target hash when the second leg returns none', async () => {
+        submitSecondLegMock.mockResolvedValue({ transactionHash: undefined });
+
+        const result = await resumeServerQuote({
+          messenger,
+          transaction: resumeTransaction,
+        });
+
+        expect(result).toStrictEqual({ transactionHash: TARGET_HASH_MOCK });
+      });
+
+      it('does not submit the second leg when the request fails', async () => {
+        getServerStatusMock.mockResolvedValue({ status: ServerStatus.Failed });
+
+        await expect(
+          resumeServerQuote({ messenger, transaction: resumeTransaction }),
+        ).rejects.toThrow('Server intent failed');
+
+        expect(submitSecondLegMock).not.toHaveBeenCalled();
+      });
+
+      it('rebuilds the transaction data for a post-quote second leg', async () => {
+        const overrideCalls = [
+          {
+            data: '0xdeposit' as Hex,
+            to: QUOTE_FROM_MOCK,
+            value: '0x0' as Hex,
+          },
+        ];
+
+        resumeTransaction.metamaskPay = {
+          ...resumeTransaction.metamaskPay,
+          isPostQuote: true,
+          secondLeg: {
+            ...SECOND_LEG_MOCK,
+            paymentOverride: PaymentOverride.MoneyAccount,
+          },
+        };
+
+        getControllerStateMock.mockReturnValue({
+          transactionData: {},
+          transactions: [],
+        });
+        getPaymentOverrideDataMock.mockResolvedValue({ calls: overrideCalls });
+
+        await resumeServerQuote({ messenger, transaction: resumeTransaction });
+
+        const { getCalls } = submitSecondLegMock.mock.calls[0][0];
+
+        expect(await getCalls?.('1500000')).toStrictEqual(overrideCalls);
+        expect(getPaymentOverrideDataMock).toHaveBeenCalledWith({
+          amount: '1.5',
+          transaction: resumeTransaction,
+          transactionData: {
+            atomic: false,
+            isLoading: false,
+            isPostQuote: true,
+            paymentOverride: PaymentOverride.MoneyAccount,
+            tokens: [],
+          },
+        });
+      });
+
+      it('waits for a published second leg instead of submitting it again', async () => {
+        resumeTransaction.requiredTransactionIds = ['source-1', 'leg-1'];
+        resumeTransaction.metamaskPay = {
+          ...resumeTransaction.metamaskPay,
+          secondLeg: { ...SECOND_LEG_MOCK, transactionIds: ['leg-1'] },
+        };
+
+        children = [
+          buildChild('source-1', TransactionStatus.confirmed, SOURCE_HASH_MOCK),
+          buildChild(
+            'leg-1',
+            TransactionStatus.submitted,
+            SECOND_LEG_HASH_MOCK,
+          ),
+        ];
+
+        const result = await resumeServerQuote({
+          messenger,
+          transaction: resumeTransaction,
+        });
+
+        expect(waitForTransactionConfirmedMock).toHaveBeenCalledWith(
+          'leg-1',
+          messenger,
+        );
+        expect(waitForTransactionConfirmedMock).not.toHaveBeenCalledWith(
+          'source-1',
+          messenger,
+        );
+        expect(getServerStatusMock).not.toHaveBeenCalled();
+        expect(submitSecondLegMock).not.toHaveBeenCalled();
+        expect(result).toStrictEqual({ transactionHash: SECOND_LEG_HASH_MOCK });
+        expect(currentTransaction.isIntentComplete).toBe(true);
+      });
+
+      it.each([TransactionStatus.approved, TransactionStatus.signed])(
+        'fails a %s second leg and submits it again',
+        async (status) => {
+          resumeTransaction.requiredTransactionIds = ['source-1', 'leg-1'];
+          resumeTransaction.metamaskPay = {
+            ...resumeTransaction.metamaskPay,
+            secondLeg: { ...SECOND_LEG_MOCK, transactionIds: ['leg-1'] },
+          };
+
+          children = [
+            buildChild(
+              'source-1',
+              TransactionStatus.confirmed,
+              SOURCE_HASH_MOCK,
+            ),
+            buildChild('leg-1', status),
+          ];
+
+          const result = await resumeServerQuote({
+            messenger,
+            transaction: resumeTransaction,
+          });
+
+          expect(failTransactionMock).toHaveBeenCalledWith(
+            'leg-1',
+            new Error('Second leg not published before restart'),
+          );
+          expect(waitForTransactionConfirmedMock).toHaveBeenCalledWith(
+            'source-1',
+            messenger,
+          );
+          expect(waitForTransactionConfirmedMock).not.toHaveBeenCalledWith(
+            'leg-1',
+            messenger,
+          );
+          expect(submitSecondLegMock).toHaveBeenCalled();
+          expect(result).toStrictEqual({
+            transactionHash: SECOND_LEG_HASH_MOCK,
+          });
+        },
+      );
     });
   });
 });
