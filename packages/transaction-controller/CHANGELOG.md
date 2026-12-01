@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Bump `fast-json-patch` from `^3.1.1` to `^3.1.2` ([#11815](https://github.com/MetaMask/core/pull/11815))
+- Bump `bignumber.js` from `^9.1.2` to `^11.1.5` ([#11587](https://github.com/MetaMask/core/pull/11587))
 
 ## [74.6.0]
 
