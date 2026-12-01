@@ -9,7 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `KycController` accepts an optional `idosRelayInserterId` to send a separate Kwil authorization for session creation and refresh, and a separate delete-only authorization for irreversible Kwil deletion after AAL2 preparation. Enable it only after kyc-api and Relay/Kwil support both flows. The default behavior is unchanged ([#TBD](https://github.com/MetaMask/core/pull/TBD))
+- `KycController` accepts an optional `idosRelayInserterId` to send a separate Kwil authorization for session creation and refresh, and a separate delete-only authorization for irreversible Kwil deletion after AAL2 preparation. Enable it only after kyc-api and Relay/Kwil support both flows. The default behavior is unchanged ([#11838](https://github.com/MetaMask/core/pull/11838))
+
+### Changed
+
+- Bump `@tanstack/query-core` from `^5.107.1` to `^5.108.4` ([#11815](https://github.com/MetaMask/core/pull/11815))
 
 ## [1.0.0]
 
