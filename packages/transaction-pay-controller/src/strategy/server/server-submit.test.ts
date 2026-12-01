@@ -32,6 +32,7 @@ import { submitSecondLeg } from '../../utils/second-leg.js';
 import {
   buildCaipAssetType,
   getLiveTokenBalanceOrUndefined,
+  getTokenInfo,
 } from '../../utils/token.js';
 import {
   collectTransactionIds,
@@ -77,6 +78,7 @@ vi.mock(import('../../utils/token.js'), async (importOriginal) => ({
   ...(await importOriginal()),
   getLiveTokenBalanceOrUndefined: vi.fn(),
   getTokenFiatRate: vi.fn(),
+  getTokenInfo: vi.fn(),
 }));
 vi.mock(import('../../utils/transaction.js'), async (importOriginal) => ({
   ...(await importOriginal()),
@@ -548,14 +550,9 @@ describe('submitServerQuotes', () => {
       expect(result).toStrictEqual({ transactionHash: SECOND_LEG_HASH_MOCK });
     });
 
-    it('persists the second leg before submitting', async () => {
+    it('persists that a second leg is required before submitting', async () => {
       submitServerIntentMock.mockImplementation(async () => {
-        expect(currentTransaction.metamaskPay?.secondLeg).toStrictEqual({
-          chainId: '0x1',
-          decimals: 6,
-          from: QUOTE_FROM_MOCK,
-          tokenAddress: TARGET_TOKEN_ADDRESS_MOCK,
-        });
+        expect(currentTransaction.metamaskPay?.requiresSecondLeg).toBe(true);
         return { id: 'submitted-id-mock', success: true };
       });
 
@@ -566,61 +563,9 @@ describe('submitServerQuotes', () => {
         expect.objectContaining({
           provider: ORIGINAL_QUOTE_MOCK.provider,
           requestId: 'submitted-id-mock',
+          requiresSecondLeg: true,
         }),
       );
-    });
-
-    it('persists the payment override for a post-quote second leg', async () => {
-      getControllerStateMock.mockReturnValue({
-        transactionData: {},
-        transactions: [],
-      });
-      getPaymentOverrideDataMock.mockResolvedValue({ calls: [] });
-
-      request.quotes = [
-        {
-          ...cloneDeep(QUOTE_MOCK),
-          request: {
-            ...QUOTE_MOCK.request,
-            isPostQuote: true,
-            paymentOverride: PaymentOverride.MoneyAccount,
-          },
-          requiresSecondLeg: true,
-        },
-      ];
-
-      await submitServerQuotes(request);
-
-      expect(currentTransaction.metamaskPay?.secondLeg).toStrictEqual(
-        expect.objectContaining({
-          paymentOverride: PaymentOverride.MoneyAccount,
-        }),
-      );
-    });
-
-    it('does not persist the payment override when not post-quote', async () => {
-      getControllerStateMock.mockReturnValue({
-        transactionData: {},
-        transactions: [],
-      });
-      getPaymentOverrideDataMock.mockResolvedValue({ calls: [] });
-
-      request.quotes = [
-        {
-          ...cloneDeep(QUOTE_MOCK),
-          request: {
-            ...QUOTE_MOCK.request,
-            paymentOverride: PaymentOverride.MoneyAccount,
-          },
-          requiresSecondLeg: true,
-        },
-      ];
-
-      await submitServerQuotes(request);
-
-      expect(
-        currentTransaction.metamaskPay?.secondLeg?.paymentOverride,
-      ).toBeUndefined();
     });
 
     it('submits from the quote recipient when set', async () => {
@@ -2344,7 +2289,31 @@ describe('submitServerQuotes', () => {
     it('does not persist a second leg when the quote embedded the calls', async () => {
       await submitServerQuotes(request);
 
-      expect(currentTransaction.metamaskPay?.secondLeg).toBeUndefined();
+      expect(currentTransaction.metamaskPay?.requiresSecondLeg).toBeUndefined();
+    });
+
+    it('persists the payment override', async () => {
+      getControllerStateMock.mockReturnValue({
+        transactionData: {},
+        transactions: [],
+      });
+      getPaymentOverrideDataMock.mockResolvedValue({ calls: [] });
+
+      request.quotes[0].request.paymentOverride = PaymentOverride.MoneyAccount;
+
+      await submitServerQuotes(request);
+
+      expect(currentTransaction.metamaskPay?.paymentOverride).toBe(
+        PaymentOverride.MoneyAccount,
+      );
+    });
+
+    it('does not persist a payment override when there is none', async () => {
+      await submitServerQuotes(request);
+
+      expect(currentTransaction.metamaskPay).not.toHaveProperty(
+        'paymentOverride',
+      );
     });
 
     it('measures elapsed time from the parent submitted time', async () => {
@@ -2368,13 +2337,10 @@ describe('submitServerQuotes', () => {
 
   describe('resumeServerQuote', () => {
     const SECOND_LEG_HASH_MOCK = '0xsecondleg' as Hex;
-    const SECOND_LEG_MOCK = {
-      chainId: '0x1' as Hex,
-      decimals: 6,
-      from: QUOTE_FROM_MOCK,
-      tokenAddress: TARGET_TOKEN_ADDRESS_MOCK,
-    };
+    const MONEY_ACCOUNT_MOCK =
+      '0x7777777777777777777777777777777777777777' as Hex;
 
+    const getTokenInfoMock = vi.mocked(getTokenInfo);
     const getTransactionMock = vi.mocked(getTransaction);
     const submitSecondLegMock = vi.mocked(submitSecondLeg);
     const waitForKeyringUnlockMock = vi.mocked(waitForKeyringUnlock);
@@ -2590,11 +2556,18 @@ describe('submitServerQuotes', () => {
       beforeEach(() => {
         resumeTransaction.metamaskPay = {
           ...resumeTransaction.metamaskPay,
-          secondLeg: cloneDeep(SECOND_LEG_MOCK),
+          requiresSecondLeg: true,
         };
+        resumeTransaction.requiredAssets = [
+          {
+            address: TARGET_TOKEN_ADDRESS_MOCK,
+            amount: '0x1',
+            standard: 'erc20',
+          },
+        ];
       });
 
-      it('submits the second leg after the request settles', async () => {
+      it('submits the second leg from the transaction account after the request settles', async () => {
         const result = await resumeServerQuote({
           messenger,
           transaction: resumeTransaction,
@@ -2602,7 +2575,7 @@ describe('submitServerQuotes', () => {
 
         expect(submitSecondLegMock).toHaveBeenCalledWith({
           chainId: '0x1',
-          from: QUOTE_FROM_MOCK,
+          from: ORIGINAL_FROM_MOCK,
           getCalls: undefined,
           messenger,
           settlementHash: TARGET_HASH_MOCK,
@@ -2611,6 +2584,31 @@ describe('submitServerQuotes', () => {
         });
         expect(result).toStrictEqual({ transactionHash: SECOND_LEG_HASH_MOCK });
         expect(currentTransaction.isIntentComplete).toBe(true);
+      });
+
+      it('submits the second leg for the token transferred by the transaction', async () => {
+        resumeTransaction.requiredAssets = undefined;
+        resumeTransaction.txParams = {
+          ...resumeTransaction.txParams,
+          data: '0xa9059cbb0000',
+          to: TARGET_TOKEN_ADDRESS_MOCK,
+        };
+
+        await resumeServerQuote({ messenger, transaction: resumeTransaction });
+
+        expect(submitSecondLegMock).toHaveBeenCalledWith(
+          expect.objectContaining({ tokenAddress: TARGET_TOKEN_ADDRESS_MOCK }),
+        );
+      });
+
+      it('throws when the transaction requires no token', async () => {
+        resumeTransaction.requiredAssets = undefined;
+
+        await expect(
+          resumeServerQuote({ messenger, transaction: resumeTransaction }),
+        ).rejects.toThrow('Missing second leg token');
+
+        expect(submitSecondLegMock).not.toHaveBeenCalled();
       });
 
       it('submits the second leg with the latest parent transaction', async () => {
@@ -2667,45 +2665,119 @@ describe('submitServerQuotes', () => {
         expect(submitSecondLegMock).not.toHaveBeenCalled();
       });
 
-      it('rebuilds the transaction data for a post-quote second leg', async () => {
-        const overrideCalls = [
+      describe('post-quote', () => {
+        const OVERRIDE_CALLS_MOCK = [
           {
             data: '0xdeposit' as Hex,
-            to: QUOTE_FROM_MOCK,
+            to: MONEY_ACCOUNT_MOCK,
             value: '0x0' as Hex,
           },
         ];
 
-        resumeTransaction.metamaskPay = {
-          ...resumeTransaction.metamaskPay,
+        const REBUILT_TRANSACTION_DATA_MOCK = {
+          atomic: false,
+          isLoading: false,
           isPostQuote: true,
-          secondLeg: {
-            ...SECOND_LEG_MOCK,
-            paymentOverride: PaymentOverride.MoneyAccount,
-          },
+          paymentOverride: PaymentOverride.MoneyAccount,
+          tokens: [],
         };
 
-        getControllerStateMock.mockReturnValue({
-          transactionData: {},
-          transactions: [],
-        });
-        getPaymentOverrideDataMock.mockResolvedValue({ calls: overrideCalls });
-
-        await resumeServerQuote({ messenger, transaction: resumeTransaction });
-
-        const { getCalls } = submitSecondLegMock.mock.calls[0][0];
-
-        expect(await getCalls?.('1500000')).toStrictEqual(overrideCalls);
-        expect(getPaymentOverrideDataMock).toHaveBeenCalledWith({
-          amount: '1.5',
-          transaction: resumeTransaction,
-          transactionData: {
-            atomic: false,
-            isLoading: false,
+        beforeEach(() => {
+          resumeTransaction.metamaskPay = {
+            ...resumeTransaction.metamaskPay,
+            chainId: '0x8f',
             isPostQuote: true,
             paymentOverride: PaymentOverride.MoneyAccount,
-            tokens: [],
+            tokenAddress: TARGET_TOKEN_ADDRESS_MOCK,
+          };
+
+          getControllerStateMock.mockReturnValue({
+            transactionData: {},
+            transactions: [],
+          });
+          getPaymentOverrideDataMock.mockResolvedValue({
+            calls: OVERRIDE_CALLS_MOCK,
+            recipient: MONEY_ACCOUNT_MOCK,
+          });
+          getTokenInfoMock.mockReturnValue({ decimals: 6, symbol: 'mUSD' });
+        });
+
+        it('submits the second leg in the destination token from the payment override recipient', async () => {
+          await resumeServerQuote({
+            messenger,
+            transaction: resumeTransaction,
+          });
+
+          expect(getTokenInfoMock).toHaveBeenCalledWith(
+            messenger,
+            TARGET_TOKEN_ADDRESS_MOCK,
+            '0x8f',
+          );
+          expect(getPaymentOverrideDataMock).toHaveBeenCalledWith({
+            amount: '0',
+            transaction: resumeTransaction,
+            transactionData: REBUILT_TRANSACTION_DATA_MOCK,
+          });
+          expect(submitSecondLegMock).toHaveBeenCalledWith(
+            expect.objectContaining({
+              chainId: '0x8f',
+              from: MONEY_ACCOUNT_MOCK,
+              tokenAddress: TARGET_TOKEN_ADDRESS_MOCK,
+            }),
+          );
+        });
+
+        it('builds the calls for the settled amount from the rebuilt transaction data', async () => {
+          await resumeServerQuote({
+            messenger,
+            transaction: resumeTransaction,
+          });
+
+          const { getCalls } = submitSecondLegMock.mock.calls[0][0];
+
+          expect(await getCalls?.('1500000')).toStrictEqual(
+            OVERRIDE_CALLS_MOCK,
+          );
+          expect(getPaymentOverrideDataMock).toHaveBeenLastCalledWith({
+            amount: '1.5',
+            transaction: resumeTransaction,
+            transactionData: REBUILT_TRANSACTION_DATA_MOCK,
+          });
+        });
+
+        it.each([
+          ['chain ID', { chainId: undefined }],
+          ['token address', { tokenAddress: undefined }],
+        ])(
+          'throws when the destination %s is missing',
+          async (_, metamaskPay) => {
+            resumeTransaction.metamaskPay = {
+              ...resumeTransaction.metamaskPay,
+              ...metamaskPay,
+            };
+
+            await expect(
+              resumeServerQuote({ messenger, transaction: resumeTransaction }),
+            ).rejects.toThrow('Missing second leg token');
           },
+        );
+
+        it('throws when the destination token decimals are unknown', async () => {
+          getTokenInfoMock.mockReturnValue(undefined);
+
+          await expect(
+            resumeServerQuote({ messenger, transaction: resumeTransaction }),
+          ).rejects.toThrow('Missing second leg token decimals');
+        });
+
+        it('throws when the payment override returns no recipient', async () => {
+          getPaymentOverrideDataMock.mockResolvedValue({ calls: [] });
+
+          await expect(
+            resumeServerQuote({ messenger, transaction: resumeTransaction }),
+          ).rejects.toThrow('Missing post-quote payment override recipient');
+
+          expect(submitSecondLegMock).not.toHaveBeenCalled();
         });
       });
 
@@ -2713,7 +2785,7 @@ describe('submitServerQuotes', () => {
         resumeTransaction.requiredTransactionIds = ['source-1', 'leg-1'];
         resumeTransaction.metamaskPay = {
           ...resumeTransaction.metamaskPay,
-          secondLeg: { ...SECOND_LEG_MOCK, transactionIds: ['leg-1'] },
+          secondLegTransactionId: 'leg-1',
         };
 
         children = [
@@ -2750,7 +2822,7 @@ describe('submitServerQuotes', () => {
           resumeTransaction.requiredTransactionIds = ['source-1', 'leg-1'];
           resumeTransaction.metamaskPay = {
             ...resumeTransaction.metamaskPay,
-            secondLeg: { ...SECOND_LEG_MOCK, transactionIds: ['leg-1'] },
+            secondLegTransactionId: 'leg-1',
           };
 
           children = [
@@ -2785,6 +2857,18 @@ describe('submitServerQuotes', () => {
           });
         },
       );
+
+      it('submits the second leg again when the recorded transaction no longer exists', async () => {
+        resumeTransaction.metamaskPay = {
+          ...resumeTransaction.metamaskPay,
+          secondLegTransactionId: 'leg-1',
+        };
+
+        await resumeServerQuote({ messenger, transaction: resumeTransaction });
+
+        expect(failTransactionMock).not.toHaveBeenCalled();
+        expect(submitSecondLegMock).toHaveBeenCalled();
+      });
     });
   });
 });

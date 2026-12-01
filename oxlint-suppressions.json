@@ -7380,10 +7380,10 @@
       "count": 1
     },
     "typescript/no-unsafe-call": {
-      "count": 29
+      "count": 28
     },
     "typescript/no-unsafe-member-access": {
-      "count": 37
+      "count": 36
     }
   },
   "packages/transaction-pay-controller/src/strategy/server/server-submit.ts": {

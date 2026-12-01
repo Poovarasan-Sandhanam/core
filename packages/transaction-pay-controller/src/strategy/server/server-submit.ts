@@ -44,10 +44,12 @@ import {
   sweepPolymarketDepositWallet,
 } from '../../utils/polymarket/withdraw.js';
 import { getNetworkClientId, rpcRequest } from '../../utils/provider.js';
+import { getRequiredTokenAddress } from '../../utils/required-tokens.js';
 import { submitSecondLeg } from '../../utils/second-leg.js';
 import {
   getEvmQuoteSource,
   getLiveTokenBalanceOrUndefined,
+  getTokenInfo,
   normalizeTokenAddress,
   TokenAddressTarget,
 } from '../../utils/token.js';
@@ -86,7 +88,16 @@ const MISSING_TARGET_HASH = '0x' as Hex;
 
 const RETRYABLE_CLIENT_ERROR_STATUSES = [408, 429];
 
-type SecondLeg = NonNullable<MetamaskPayMetadata['secondLeg']>;
+type SecondLeg = {
+  /** Chain the funds settle on and the second leg is submitted on. */
+  chainId: Hex;
+  /** Decimals of the settled token, needed by a post-quote second leg. */
+  decimals?: number;
+  /** Account that receives the settled funds and submits the second leg. */
+  from: Hex;
+  /** Address of the settled token. */
+  tokenAddress: Hex;
+};
 
 type ServerRequest = {
   /** ID to poll. */
@@ -189,22 +200,33 @@ export async function resumeServerQuote(
   request: PayStrategyResumeRequest,
 ): Promise<{ transactionHash?: Hex }> {
   const { messenger, transaction } = request;
-  const { isPostQuote, provider, requestId, secondLeg } =
-    transaction.metamaskPay ?? {};
+  const { metamaskPay } = transaction;
 
-  if (!provider || !requestId) {
+  if (!metamaskPay?.provider || !metamaskPay.requestId) {
     throw new Error('Missing server request');
   }
+
+  const {
+    isPostQuote,
+    provider,
+    requestId,
+    requiresSecondLeg,
+    secondLegTransactionId,
+  } = metamaskPay;
 
   log('Resuming server request', {
     id: transaction.id,
     provider,
     requestId,
-    secondLeg,
+    requiresSecondLeg,
   });
 
-  const publishedSecondLegHash = secondLeg
-    ? await waitForPublishedSecondLeg(transaction, secondLeg, messenger)
+  const publishedSecondLegHash = requiresSecondLeg
+    ? await waitForPublishedSecondLeg(
+        transaction,
+        secondLegTransactionId,
+        messenger,
+      )
     : undefined;
 
   if (publishedSecondLegHash) {
@@ -212,7 +234,11 @@ export async function resumeServerQuote(
     return { transactionHash: publishedSecondLegHash };
   }
 
-  await waitForSourceTransactions(transaction, messenger);
+  await waitForSourceTransactions(
+    transaction,
+    secondLegTransactionId,
+    messenger,
+  );
 
   const completion = await waitForServerCompletion(
     { id: requestId, provider },
@@ -228,16 +254,23 @@ export async function resumeServerQuote(
 
   let secondLegHash: Hex | undefined;
 
-  if (secondLeg) {
+  if (requiresSecondLeg) {
     // Polling can take minutes, during which the wallet may have been locked.
     await waitForKeyringUnlock(messenger);
+
+    const latestTransaction =
+      getTransaction(transaction.id, messenger) ?? transaction;
 
     secondLegHash = await submitServerSecondLeg({
       isPostQuote: Boolean(isPostQuote),
       messenger,
-      secondLeg,
+      secondLeg: await getResumedSecondLeg(
+        latestTransaction,
+        metamaskPay,
+        messenger,
+      ),
       targetHash,
-      transaction: getTransaction(transaction.id, messenger) ?? transaction,
+      transaction: latestTransaction,
     });
   }
 
@@ -387,10 +420,13 @@ async function executeSingleServerQuote(
   // Deposit wallet sweeps need in-memory state, so those quotes are not
   // resumable.
   if (isResumable) {
+    const { paymentOverride } = quote.request;
+
     persistResumeData(transaction.id, messenger, {
+      ...(paymentOverride ? { paymentOverride } : {}),
       provider: serverRequest.provider,
       requestId: serverRequest.id,
-      secondLeg,
+      ...(quote.requiresSecondLeg ? { requiresSecondLeg: true } : {}),
     });
   }
 
@@ -485,7 +521,10 @@ async function executeSingleServerQuote(
 function persistResumeData(
   transactionId: string,
   messenger: TransactionPayControllerMessenger,
-  data: Pick<MetamaskPayMetadata, 'provider' | 'requestId' | 'secondLeg'>,
+  data: Pick<
+    MetamaskPayMetadata,
+    'paymentOverride' | 'provider' | 'requestId' | 'requiresSecondLeg'
+  >,
 ): void {
   updateTransaction(
     { transactionId, messenger, note: 'Add server request for resume' },
@@ -502,22 +541,78 @@ function persistResumeData(
  * @returns The second leg.
  */
 function getSecondLeg(quote: TransactionPayQuote<ServerQuote>): SecondLeg {
-  const {
-    from,
-    isPostQuote,
-    paymentOverride,
-    recipient,
-    targetChainId,
-    targetTokenAddress,
-  } = quote.request;
+  const { from, recipient, targetChainId, targetTokenAddress } = quote.request;
 
   return {
     chainId: targetChainId,
     decimals: quote.original.output.decimals,
     from: recipient ?? from,
-    ...(isPostQuote && paymentOverride ? { paymentOverride } : {}),
     tokenAddress: targetTokenAddress,
   };
+}
+
+/**
+ * Rebuild the second leg of a resumed transaction, as the quote is not
+ * persisted.
+ *
+ * A post-quote second leg settles in the selected destination token, which
+ * `metamaskPay` stores as the payment token, on the account returned by the
+ * payment override. Otherwise the second leg re-runs the transaction's own
+ * calls, so it settles in the required token on the transaction's account.
+ *
+ * @param transaction - Parent transaction being resumed.
+ * @param metamaskPay - Persisted pay metadata of the resumed transaction.
+ * @param messenger - Controller messenger.
+ * @returns The second leg.
+ */
+async function getResumedSecondLeg(
+  transaction: TransactionMeta,
+  metamaskPay: MetamaskPayMetadata,
+  messenger: TransactionPayControllerMessenger,
+): Promise<SecondLeg> {
+  const { chainId, isPostQuote, tokenAddress } = metamaskPay;
+
+  if (!isPostQuote) {
+    const requiredTokenAddress = getRequiredTokenAddress(transaction);
+
+    if (!requiredTokenAddress) {
+      throw new Error('Missing second leg token');
+    }
+
+    return {
+      chainId: transaction.chainId,
+      from: transaction.txParams.from as Hex,
+      tokenAddress: requiredTokenAddress,
+    };
+  }
+
+  if (!chainId || !tokenAddress) {
+    throw new Error('Missing second leg token');
+  }
+
+  const decimals = getTokenInfo(messenger, tokenAddress, chainId)?.decimals;
+
+  if (decimals === undefined) {
+    throw new Error('Missing second leg token decimals');
+  }
+
+  const { recipient } = await messenger.call(
+    'TransactionPayController:getPaymentOverrideData',
+    {
+      amount: '0',
+      transaction,
+      transactionData: getPaymentOverrideTransactionData(
+        transaction,
+        messenger,
+      ),
+    },
+  );
+
+  if (!recipient) {
+    throw new Error('Missing post-quote payment override recipient');
+  }
+
+  return { chainId, decimals, from: recipient, tokenAddress };
 }
 
 /**
@@ -527,47 +622,48 @@ function getSecondLeg(quote: TransactionPayQuote<ServerQuote>): SecondLeg {
  * publishes it after a restart.
  *
  * @param transaction - Parent transaction being resumed.
- * @param secondLeg - Persisted second leg.
+ * @param secondLegTransactionId - ID of the recorded second leg transaction.
  * @param messenger - Controller messenger.
  * @returns The hash of the confirmed second leg, or undefined if it was never
  * published.
  */
 async function waitForPublishedSecondLeg(
   transaction: TransactionMeta,
-  secondLeg: SecondLeg,
+  secondLegTransactionId: string | undefined,
   messenger: TransactionPayControllerMessenger,
 ): Promise<Hex | undefined> {
-  const children = getChildTransactions(secondLeg.transactionIds, messenger);
+  const [child] = getChildTransactions(
+    secondLegTransactionId ? [secondLegTransactionId] : [],
+    messenger,
+  );
+
+  if (!child) {
+    return undefined;
+  }
 
   failUnpublishedTransactions(
     transaction.id,
-    children,
+    [child],
     messenger,
     'Second leg not published before restart',
   );
 
-  const published = children.filter((child) =>
-    [TransactionStatus.confirmed, TransactionStatus.submitted].includes(
+  if (
+    ![TransactionStatus.confirmed, TransactionStatus.submitted].includes(
       child.status,
-    ),
-  );
-
-  if (!published.length) {
+    )
+  ) {
     return undefined;
   }
 
   log('Waiting for published second leg', {
     id: transaction.id,
-    transactionIds: published.map((child) => child.id),
+    secondLegTransactionId: child.id,
   });
 
-  await Promise.all(
-    published.map((child) => waitForTransactionConfirmed(child.id, messenger)),
-  );
+  await waitForTransactionConfirmed(child.id, messenger);
 
-  return getTransaction(published.at(-1)?.id as string, messenger)?.hash as
-    | Hex
-    | undefined;
+  return getTransaction(child.id, messenger)?.hash as Hex | undefined;
 }
 
 /**
@@ -578,16 +674,16 @@ async function waitForPublishedSecondLeg(
  * since nothing publishes it after a restart.
  *
  * @param transaction - Parent transaction being resumed.
+ * @param secondLegTransactionId - ID of the recorded second leg transaction.
  * @param messenger - Controller messenger.
  */
 async function waitForSourceTransactions(
   transaction: TransactionMeta,
+  secondLegTransactionId: string | undefined,
   messenger: TransactionPayControllerMessenger,
 ): Promise<void> {
-  const secondLegIds = transaction.metamaskPay?.secondLeg?.transactionIds ?? [];
-
   const sourceIds = (transaction.requiredTransactionIds ?? []).filter(
-    (id) => !secondLegIds.includes(id),
+    (id) => id !== secondLegTransactionId,
   );
 
   const children = getChildTransactions(sourceIds, messenger);
@@ -642,10 +738,10 @@ async function waitForSourceTransactions(
  * @returns The child transactions.
  */
 function getChildTransactions(
-  transactionIds: string[] | undefined,
+  transactionIds: string[],
   messenger: TransactionPayControllerMessenger,
 ): TransactionMeta[] {
-  return (transactionIds ?? [])
+  return transactionIds
     .map((id) => getTransaction(id, messenger))
     .filter((child): child is TransactionMeta => Boolean(child));
 }
@@ -762,8 +858,9 @@ async function submitServerSecondLeg({
     getCalls: isPostQuote
       ? async (sourceAmountRaw): Promise<BatchTransactionParams[]> =>
           await buildPaymentOverrideCalls({
+            // Always set for a post-quote second leg.
+            decimals: secondLeg.decimals as number,
             messenger,
-            secondLeg,
             sourceAmountRaw,
             transaction,
           })
@@ -780,55 +877,73 @@ async function submitServerSecondLeg({
 /**
  * Build the second-leg batch from the payment override for the settled amount.
  *
- * After a restart the pay controller no longer has the transaction data, so
- * it is rebuilt from the persisted second leg.
- *
  * @param options - Build options.
+ * @param options.decimals - Decimals of the settled token.
  * @param options.messenger - Controller messenger.
- * @param options.secondLeg - Second leg being submitted.
  * @param options.sourceAmountRaw - Settled amount in raw units.
  * @param options.transaction - Original transaction meta.
  * @returns The batch calls.
  */
 async function buildPaymentOverrideCalls({
+  decimals,
   messenger,
-  secondLeg,
   sourceAmountRaw,
   transaction,
 }: {
+  decimals: number;
   messenger: TransactionPayControllerMessenger;
-  secondLeg: SecondLeg;
   sourceAmountRaw: string;
   transaction: TransactionMeta;
 }): Promise<BatchTransactionParams[]> {
-  const { transactionData: transactionDataList } = messenger.call(
-    'TransactionPayController:getState',
-  );
-
-  const transactionData: TransactionData = transactionDataList[
-    transaction.id
-  ] ?? {
-    atomic: false,
-    isLoading: false,
-    isPostQuote: true,
-    paymentOverride: secondLeg.paymentOverride as PaymentOverride | undefined,
-    tokens: [],
-  };
-
-  const amount = new BigNumber(sourceAmountRaw)
-    .shiftedBy(-secondLeg.decimals)
-    .toFixed();
+  const amount = new BigNumber(sourceAmountRaw).shiftedBy(-decimals).toFixed();
 
   const { calls } = await messenger.call(
     'TransactionPayController:getPaymentOverrideData',
     {
       amount,
       transaction,
-      transactionData,
+      transactionData: getPaymentOverrideTransactionData(
+        transaction,
+        messenger,
+      ),
     },
   );
 
   return calls;
+}
+
+/**
+ * Get the pay controller data passed to the payment override of a post-quote
+ * second leg.
+ *
+ * The pay controller does not persist its transaction data, so after a
+ * restart it is rebuilt from the persisted payment override. The override
+ * only reads `atomic`, `isPostQuote` and `paymentOverride`, and a post-quote
+ * second leg is only required when the flow is not atomic.
+ *
+ * @param transaction - Original transaction meta.
+ * @param messenger - Controller messenger.
+ * @returns The transaction data.
+ */
+function getPaymentOverrideTransactionData(
+  transaction: TransactionMeta,
+  messenger: TransactionPayControllerMessenger,
+): TransactionData {
+  const { transactionData } = messenger.call(
+    'TransactionPayController:getState',
+  );
+
+  return (
+    transactionData[transaction.id] ?? {
+      atomic: false,
+      isLoading: false,
+      isPostQuote: true,
+      paymentOverride: transaction.metamaskPay?.paymentOverride as
+        | PaymentOverride
+        | undefined,
+      tokens: [],
+    }
+  );
 }
 
 /**

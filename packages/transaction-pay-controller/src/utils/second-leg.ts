@@ -311,9 +311,8 @@ async function submitBatch({
         tx.requiredTransactionIds.push(id);
 
         // Recorded so a resume can find the second leg after a restart.
-        if (tx.metamaskPay?.secondLeg) {
-          tx.metamaskPay.secondLeg.transactionIds ??= [];
-          tx.metamaskPay.secondLeg.transactionIds.push(id);
+        if (tx.metamaskPay?.requiresSecondLeg) {
+          tx.metamaskPay.secondLegTransactionId = id;
         }
       },
     );
